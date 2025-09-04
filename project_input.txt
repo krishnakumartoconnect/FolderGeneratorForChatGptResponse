@@ -1,0 +1,170 @@
+✅ Project Structure
+secure_api/
+├── main.py                   # FastAPI entrypoint
+├── auth.py                   # JWT token logic
+├── models.py                 # Pydantic models
+├── ratelimit.py              # Middleware for rate limiting
+├── secrets_manager.py        # AWS Secrets Manager integration
+├── utils.py                  # Input sanitization
+├── requirements.txt
+└── .env                      # Local secrets for dev
+
+📄 requirements.txt
+fastapi
+uvicorn
+python-jose
+passlib[bcrypt]
+pydantic
+python-dotenv
+redis
+boto3
+
+🔐 auth.py
+from datetime import datetime, timedelta
+from jose import JWTError, jwt
+from fastapi import Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer
+from dotenv import load_dotenv
+import os
+
+load_dotenv()
+SECRET_KEY = os.getenv("JWT_SECRET_KEY", "changeme")
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = 30
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
+
+def create_access_token(data: dict, expires_delta: timedelta = None):
+    to_encode = data.copy()
+    expire = datetime.utcnow() + (expires_delta or timedelta(minutes=30))
+    to_encode.update({"exp": expire})
+    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+
+async def get_current_user(token: str = Depends(oauth2_scheme)):
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        username = payload.get("sub")
+        if username is None:
+            raise HTTPException(status_code=401, detail="Invalid token")
+        return username
+    except JWTError:
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+📦 models.py
+from pydantic import BaseModel, Field
+
+class Token(BaseModel):
+    access_token: str
+    token_type: str
+
+class QueryRequest(BaseModel):
+    query: str = Field(..., min_length=5, max_length=300)
+
+class QueryResponse(BaseModel):
+    category: str
+    sentiment: str
+    response: str
+
+🔐 secrets_manager.py
+import boto3
+import os
+from botocore.exceptions import ClientError
+
+def get_secret(secret_name: str, region_name: str = "us-east-1") -> str:
+    client = boto3.client("secretsmanager", region_name=region_name)
+    try:
+        response = client.get_secret_value(SecretId=secret_name)
+        return response['SecretString']
+    except ClientError as e:
+        print(f"AWS Secret fetch error: {e}")
+        return os.getenv("JWT_SECRET_KEY", "changeme")
+
+🔁 ratelimit.py
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+import redis.asyncio as redis
+
+r = redis.Redis(host="localhost", port=6379, decode_responses=True)
+
+class RateLimitMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        client_ip = request.client.host
+        key = f"ratelimit:{client_ip}"
+        limit = 10
+        window = 60
+
+        current = await r.get(key)
+        if current and int(current) >= limit:
+            return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded"})
+
+        pipe = r.pipeline()
+        pipe.incr(key, 1)
+        pipe.expire(key, window)
+        await pipe.execute()
+        return await call_next(request)
+
+🧼 utils.py
+def sanitize_input(text: str) -> str:
+    return text.strip().replace("<", "").replace(">", "")
+
+🚀 main.py
+from fastapi import FastAPI, Depends, HTTPException
+from fastapi.security import OAuth2PasswordRequestForm
+from auth import create_access_token, get_current_user
+from models import Token, QueryRequest, QueryResponse
+from secrets_manager import get_secret
+from utils import sanitize_input
+from ratelimit import RateLimitMiddleware
+import redis.asyncio as redis
+import logging
+
+app = FastAPI()
+app.add_middleware(RateLimitMiddleware)
+
+logger = logging.getLogger("support-api")
+logging.basicConfig(level=logging.INFO)
+
+redis_client = redis.Redis(host="localhost", port=6379, decode_responses=True)
+
+@app.on_event("startup")
+async def load_secrets():
+    secret = get_secret("jwt-secret-key")  # Replace with your secret name
+    if secret:
+        import os
+        os.environ["JWT_SECRET_KEY"] = secret
+    logger.info("Secrets loaded.")
+
+@app.post("/token", response_model=Token)
+async def login(form_data: OAuth2PasswordRequestForm = Depends()):
+    if form_data.username == "admin" and form_data.password == "admin":
+        token = create_access_token({"sub": form_data.username})
+        return {"access_token": token, "token_type": "bearer"}
+    raise HTTPException(status_code=401, detail="Invalid credentials")
+
+@app.post("/support", response_model=QueryResponse)
+async def support(
+    request: QueryRequest,
+    user: str = Depends(get_current_user)
+):
+    query = sanitize_input(request.query)
+    logger.info(f"User {user} submitted query: {query}")
+
+    if "internet" in query:
+        category = "Technical"
+        sentiment = "Negative" if "not working" in query else "Neutral"
+        response = "Please reboot your modem."
+    elif "bill" in query or "charge" in query:
+        category = "Billing"
+        sentiment = "Neutral"
+        response = "Please check your billing section in the dashboard."
+    else:
+        category = "General"
+        sentiment = "Neutral"
+        response = "We'll get back to you shortly."
+
+    await redis_client.set(f"query:{user}:{query[:20]}", response)
+    return {"category": category, "sentiment": sentiment, "response": response}
+
+🔧 .env
+JWT_SECRET_KEY=changeme
